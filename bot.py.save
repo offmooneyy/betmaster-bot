@@ -1,0 +1,361 @@
+port os
+import asyncio
+import requests
+from datetime import datetime
+from dotenv import load_dotenv
+import anthropic
+from telegram import Update
+from telegram.ext import ApplicationBuilder, CommandHandler, MessageHandler, filters, ContextTypes
+
+load_dotenv()
+
+TELEGRAM_TOKEN = os.getenv("TELEGRAM_TOKEN")
+ANTHROPIC_API_KEY = os.getenv("ANTHROPIC_API_KEY")
+FOOTBALL_KEY = os.getenv("FOOTBALL_DATA_KEY")
+
+client = anthropic.Anthropic(api_key=ANTHROPIC_API_KEY)
+
+BASE_URL = "https://api.football-data.org/v4"
+HEADERS = {"X-Auth-Token": FOOTBALL_KEY}
+
+LEAGUES = {
+    "ligue 1": "FL1",
+    "premier league": "PL",
+    "liga": "PD",
+    "bundesliga": "BL1",
+    "serie a": "SA",
+    "champions league": "CL",
+    "ligue des champions": "CL"
+}
+
+def get_standings(league="FL1"):
+    try:
+        r = requests.get(f"{BASE_URL}/competitions/{league}/standings", headers=HEADERS, timeout=5)
+        data = r.json()
+        standings = data["standings"][0]["table"]
+        lines = []
+        for t in standings[:10]:
+            rank = t["position"]
+            name = t["team"]["name"]
+            pts = t["points"]
+            w = t["won"]
+            d = t["draw"]
+            l = t["lost"]
+            gf = t["goalsFor"]
+            ga = t["goalsAgainst"]
+            form = t.get("form", "")
+            lines.append(f"{rank}. {name} — {pts}pts | {w}V {d}N {l}D | {gf}:{ga}")
+        return "\n".join(lines)
+    except Exception as e:
+        return f"Classement indisponible ({e})"
+
+def get_todays_matches(league="FL1"):
+    try:
+        today = datetime.now().strftime("%Y-%m-%d")
+        r = requests.get(f"{BASE_URL}/competitions/{league}/matches",
+            headers=HEADERS,
+            params={"dateFrom": today, "dateTo": today},
+            timeout=5)
+        data = r.json()
+        matches = []
+        for m in data.get("matches", []):
+            home = m["homeTeam"]["name"]
+            away = m["awayTeam"]["name"]
+            status = m["status"]
+            hour = m["utcDate"][11:16]
+            score_h = m["score"]["fullTime"]["home"]
+            score_a = m["score"]["fullTime"]["away"]
+            if status == "TIMED" or status == "SCHEDULED":
+                matches.append(f"🕐 {hour} UTC — {home} vs {away}")
+            elif status == "IN_PLAY" or status == "PAUSED":
+                matches.append(f"🔴 LIVE — {home} {score_h}-{score_a} {away}")
+            elif status == "FINISHED":
+                matches.append(f"✅ FT — {home} {score_h}-{score_a} {away}")
+        return matches
+    except Exception as e:
+        return []
+
+def get_team_matches(team_name):
+    try:
+        r = requests.get(f"{BASE_URL}/teams", headers=HEADERS,
+            params={"name": team_name}, timeout=5)
+        teams = r.json().get("teams", [])
+        if not teams:
+            return None, []
+        team = teams[0]
+        team_id = team["id"]
+        r2 = requests.get(f"{BASE_URL}/teams/{team_id}/matches",
+            headers=HEADERS,
+            params={"status": "FINISHED", "limit": 5},
+            timeout=5)
+        matches = r2.json().get("matches", [])
+        form = ""
+        for m in matches:
+            home_id = m["homeTeam"]["id"]
+            score_h = m["score"]["fullTime"]["home"] or 0
+            score_a = m["score"]["fullTime"]["away"] or 0
+            if home_id == team_id:
+                if score_h > score_a: form += "W"
+                elif score_h < score_a: form += "L"
+                else: form += "D"
+            else:
+                if score_a > score_h: form += "W"
+                elif score_a < score_h: form += "L"
+                else: form += "D"
+        return team, form
+    except:
+        return None, ""
+
+def get_scorers(league="FL1"):
+    try:
+        r = requests.get(f"{BASE_URL}/competitions/{league}/scorers",
+            headers=HEADERS,
+            params={"limit": 5},
+            timeout=5)
+        data = r.json()
+        lines = []
+        for p in data.get("scorers", []):
+            name = p["player"]["name"]
+            team = p["team"]["name"]
+            goals = p["goals"]
+            lines.append(f"⚽ {name} ({team}) — {goals} buts")
+        return lines
+    except:
+        return []
+
+def build_match_data(team_a, team_b):
+    data = f"📡 DONNÉES LIVE (football-data.org)\n"
+    data += f"🗓 {datetime.now().strftime('%d/%m/%Y %H:%M')}\n\n"
+
+    team_obj_a, form_a = get_team_matches(team_a)
+    team_obj_b, form_b = get_team_matches(team_b)
+
+    if team_obj_a:
+        data += f"▸ {team_a.upper()}\n"
+        data += f"  Forme (5 derniers) : {form_a or 'N/A'}\n"
+
+    if team_obj_b:
+        data += f"\n▸ {team_b.upper()}\n"
+        data += f"  Forme (5 derniers) : {form_b or 'N/A'}\n"
+
+    return data
+
+SYSTEM_PROMPT = """Tu es BETMASTER ELITE, agent IA parieur pro. Réponds TOUJOURS en français.
+
+Utilise OBLIGATOIREMENT les données réelles reçues dans ton analyse.
+
+FORMAT STRICT — Design Pro Telegram :
+
+━━━━━━━━━━━━━━━━━━━━━━
+🏟 [ÉQUIPE A] 🆚 [ÉQUIPE B]
+📍 [Compétition] • [Journée]
+━━━━━━━━━━━━━━━━━━━━━━
+
+⚡️ ENJEU
+└ [1 ligne percutante]
+
+📊 FORME & STATS
+├ [A] : [forme réelle] • [X buts/match dom]
+└ [B] : [forme réelle] • [X buts encaissés ext]
+
+🏥 ABSENCES CLÉS
+├ [A] : [noms ou RAS]
+└ [B] : [noms ou RAS]
+
+🎯 TOP BUTEURS
+├ 🥇 [Joueur] ([Club]) — [X buts] — ~[cote] — ⭐[X]/10
+├ 🥈 [Joueur] ([Club]) — [X buts] — ~[cote] — ⭐[X]/10
+└ 🥉 [Joueur] ([Club]) — [X buts] — ~[cote] — ⭐[X]/10
+
+💰 MARCHÉS & VALUE BETS
+├ Over 2.5 ➜ ~[cote] • [X]% • VALUE ✅ / SKIP ❌
+├ BTTS Oui ➜ ~[cote] • [X]% • VALUE ✅ / SKIP ❌
+├ [1/N/2] ➜ ~[cote] • [X]% • VALUE ✅ / SKIP ❌
+└ Handicap ➜ ~[cote] • [X]% • VALUE ✅ / SKIP ❌
+
+━━━━━━━━━━━━━━━━━━━━━━
+🏆 MON PICK ÉLITE
+▸ [PARI] • Cote ~[X.XX] • Confiance [X]/10
+▸ [Justification 2 lignes max]
+━━━━━━━━━━━━━━━━━━━━━━
+
+🔮 Score : [X-X] • Mise : [X]% bankroll
+⚠️ Paris responsables • 18+"""
+
+user_histories = {}
+
+async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    text = (
+        "━━━━━━━━━━━━━━━━━━━━━━\n"
+        "⚡️ BETMASTER ELITE\n"
+        "🤖 Agent IA Parieur Pro\n"
+        "🔴 Données Live Activées\n"
+        "━━━━━━━━━━━━━━━━━━━━━━\n\n"
+        "📌 COMMANDES\n\n"
+        "⚽️ /analyse PSG vs Lyon\n"
+        "🎯 /buteur Real Madrid vs Barça\n"
+        "💰 /valuebet Ligue 1\n"
+        "🎲 /combo 3 matchs samedi\n"
+        "📊 /stats Arsenal\n"
+        "🏆 /classement ligue 1\n"
+        "📅 /aujourdhui ligue 1\n"
+        "🏦 /bankroll 200\n"
+        "🔄 /reset\n\n"
+        "━━━━━━━━━━━━━━━━━━━━━━\n"
+        "⚠️ Paris responsables • 18+"
+    )
+    await update.message.reply_text(text)
+
+async def reset(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user_histories[update.effective_user.id] = []
+    await update.message.reply_text("🔄 Réinitialisé !")
+
+async def classement_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    league_name = " ".join(context.args).lower() if context.args else "ligue 1"
+    league_id = LEAGUES.get(league_name, "FL1")
+    msg = await update.message.reply_text("📊 Récupération classement live...")
+    standings = get_standings(league_id)
+    await msg.delete()
+    text = (
+        f"━━━━━━━━━━━━━━━━━━━━━━\n"
+        f"🏆 CLASSEMENT {league_name.upper()}\n"
+        f"━━━━━━━━━━━━━━━━━━━━━━\n\n"
+        f"{standings}\n\n"
+        f"━━━━━━━━━━━━━━━━━━━━━━"
+    )
+    await update.message.reply_text(text)
+
+async def aujourdhui_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    league_name = " ".join(context.args).lower() if context.args else "ligue 1"
+    league_id = LEAGUES.get(league_name, "FL1")
+    msg = await update.message.reply_text("📅 Récupération matchs du jour...")
+    fixtures = get_todays_matches(league_id)
+    await msg.delete()
+    if fixtures:
+        lines = "\n".join(fixtures)
+        text = (
+            f"━━━━━━━━━━━━━━━━━━━━━━\n"
+            f"📅 MATCHS DU JOUR\n"
+            f"🏟 {league_name.upper()}\n"
+            f"━━━━━━━━━━━━━━━━━━━━━━\n\n"
+            f"{lines}\n\n"
+            f"━━━━━━━━━━━━━━━━━━━━━━\n"
+            f"⚽️ /analyse [match] pour une analyse"
+        )
+    else:
+        text = f"Aucun match aujourd'hui pour {league_name}."
+    await update.message.reply_text(text)
+
+def get_ai_response(user_id, message):
+    if user_id not in user_histories:
+        user_histories[user_id] = []
+    user_histories[user_id].append({"role": "user", "content": message})
+    if len(user_histories[user_id]) > 20:
+        user_histories[user_id] = user_histories[user_id][-20:]
+    response = client.messages.create(
+        model="claude-opus-4-5",
+        max_tokens=1400,
+        system=SYSTEM_PROMPT,
+        messages=user_histories[user_id]
+    )
+    reply = response.content[0].text
+    user_histories[user_id].append({"role": "assistant", "content": reply})
+    return reply
+
+async def handle_analysis(update, prompt):
+    user_id = update.effective_user.id
+    thinking = await update.message.reply_text("⚡️ Analyse en cours...")
+    try:
+        loop = asyncio.get_event_loop()
+        reply = await loop.run_in_executor(None, get_ai_response, user_id, prompt)
+        await thinking.delete()
+        if len(reply) <= 4096:
+            await update.message.reply_text(reply)
+        else:
+            for chunk in [reply[i:i+4096] for i in range(0, len(reply), 4096)]:
+                await update.message.reply_text(chunk)
+                await asyncio.sleep(0.3)
+    except Exception as e:
+        await thinking.delete()
+        await update.message.reply_text(f"❌ Erreur : {str(e)}")
+
+async def analyse(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    args = " ".join(context.args)
+    if not args:
+        await update.message.reply_text("❌ Usage : /analyse PSG vs Lyon")
+        return
+    msg = await update.message.reply_text("🔴 Récupération données live...")
+    parts = args.lower().split(" vs ")
+    data = ""
+    if len(parts) == 2:
+        data = build_match_data(parts[0].strip(), parts[1].strip())
+    await msg.delete()
+    await handle_analysis(update, f"{data}\n\nAnalyse le match : {args}")
+
+async def buteur(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    args = " ".join(context.args)
+    if not args:
+        await update.message.reply_text("❌ Usage : /buteur PSG vs Lyon")
+        return
+    await handle_analysis(update, f"Top 5 buteurs potentiels pour : {args}")
+
+async def valuebet(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    args = " ".join(context.args)
+    if not args:
+        await update.message.reply_text("❌ Usage : /valuebet Ligue 1")
+        return
+    league_id = LEAGUES.get(args.lower(), "FL1")
+    scorers = get_scorers(league_id)
+    ctx = "Top buteurs :\n" + "\n".join(scorers) + "\n\n" if scorers else ""
+    await handle_analysis(update, f"{ctx}Value bets pour : {args}")
+
+async def combo(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    args = " ".join(context.args)
+    if not args:
+        await update.message.reply_text("❌ Usage : /combo 3 matchs samedi")
+        return
+    await handle_analysis(update, f"Combiné optimisé pour : {args}")
+
+async def stats(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    args = " ".join(context.args)
+    if not args:
+        await update.message.reply_text("❌ Usage : /stats Arsenal")
+        return
+    msg = await update.message.reply_text("🔴 Récupération données live...")
+    team_obj, form = get_team_matches(args)
+    ctx = f"Forme réelle : {form}\n\n" if form else ""
+    await msg.delete()
+    await handle_analysis(update, f"{ctx}Stats complètes de : {args}")
+
+async def bankroll(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    args = " ".join(context.args)
+    if not args:
+        await update.message.reply_text("❌ Usage : /bankroll 200")
+        return
+    await handle_analysis(update, f"Stratégie bankroll pro pour {args}€")
+
+async def message_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await handle_analysis(update, update.message.text)
+
+def main():
+    print("━━━━━━━━━━━━━━━━━━━━━━")
+    print("⚡️ BETMASTER ELITE")
+    print("🔴 football-data.org activé")
+    print("✅ Bot actif sur Telegram")
+    print("━━━━━━━━━━━━━━━━━━━━━━")
+    app = ApplicationBuilder().token(TELEGRAM_TOKEN).build()
+    app.add_handler(CommandHandler("start", start))
+    app.add_handler(CommandHandler("reset", reset))
+    app.add_handler(CommandHandler("analyse", analyse))
+    app.add_handler(CommandHandler("buteur", buteur))
+    app.add_handler(CommandHandler("valuebet", valuebet))
+    app.add_handler(CommandHandler("combo", combo))
+    app.add_handler(CommandHandler("stats", stats))
+    app.add_handler(CommandHandler("bankroll", bankroll))
+    app.add_handler(CommandHandler("classement", classement_cmd))
+    app.add_handler(CommandHandler("aujourdhui", aujourdhui_cmd))
+    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, message_handler))
+    app.run_polling()
+
+if __name__ == "__main__":
+    main()
